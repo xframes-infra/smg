@@ -1606,6 +1606,24 @@ pub fn build_apps(
                 .layer(InertLayer(legacy_limit.clone())),
         );
 
+    let (video_offline_routes, video_ws_routes) = crate::routers::video::routes(
+        app_state.context.worker_registry.clone(),
+        if app_state.context.router_config.worker_overload_shed {
+            0
+        } else {
+            app_state.context.router_config.video_queue_size
+        },
+        Duration::from_secs(app_state.context.router_config.queue_timeout_secs),
+        Duration::from_secs(app_state.context.router_config.request_timeout_secs),
+    );
+    // Realtime video has capacity-one admission. Handshakes and session
+    // controls must never wait behind queued generation requests.
+    let video_ws_routes = video_ws_routes.route_layer(
+        tower::ServiceBuilder::new()
+            .layer(InertLayer(serving_auth_layer.clone()))
+            .layer(tenant_resolution_state.clone().layer()),
+    );
+
     // Multipart upload routes: auth + admission but NO WASM middleware.
     // The WASM OnRequest phase buffers the full body into a `Vec<u8>` subject
     // to the WASM manager's `max_body_size` (10MB default). Audio uploads
@@ -1616,6 +1634,7 @@ pub fn build_apps(
     // for the client, for the dispatch wait counted without the upload.
     let multipart_upload_routes = Router::new()
         .route("/v1/audio/transcriptions", post(v1_audio_transcriptions))
+        .merge(video_offline_routes)
         .route_layer(
             tower::ServiceBuilder::new()
                 .layer(InertLayer(serving_auth_layer.clone()))
@@ -1763,6 +1782,7 @@ pub fn build_apps(
     let data = Router::new()
         .merge(protected_routes)
         .merge(realtime_routes)
+        .merge(video_ws_routes)
         .merge(multipart_upload_routes)
         .merge(public_routes);
     let mut control_plane = Router::new().merge(admin_routes).merge(worker_routes);

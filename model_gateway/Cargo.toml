@@ -88,6 +88,9 @@ reqwest = { workspace = true, features = ["stream", "blocking", "json", "rustls-
 serde = { workspace = true, features = ["derive"] }
 tokio = { workspace = true, features = ["full"] }
 tokio-util.workspace = true
+tokio-tungstenite.workspace = true
+rmpv.workspace = true
+rmp-serde.workspace = true
 uuid = { workspace = true, features = ["serde", "fast-rng"] }
 
 # Workspace crates
@@ -208,7 +211,6 @@ zip = "9.0"
 # The KV-index exactness tests and the decision bench run the mock engine's
 # streams through the relay's decoder and normalizer into the gateway's index.
 engine-servicer.workspace = true
-rmp-serde.workspace = true
 
 [[bench]]
 name = "wasm_middleware_latency"

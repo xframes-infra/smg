@@ -291,6 +291,15 @@ impl StepExecutor<WorkerWorkflowData> for DiscoverModelsStep {
         }
 
         let config = &context.data.config;
+        if let Some((resolution, _)) = crate::routers::video::profile(&config.labels)
+            .map_err(|message| WorkflowError::StepFailed {
+                step_id: StepId::new("discover_models"),
+                message: message.to_owned(),
+            })?
+        {
+            context.data.model_cards = vec![ModelCard::new(format!("genesis-{resolution}"))];
+            return Ok(StepResult::Success);
+        }
         let provider = ProviderType::from_url(&config.url);
 
         // Resolve discovery API key: env var admin key > config.api_key > None (wildcard)

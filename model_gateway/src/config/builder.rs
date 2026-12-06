@@ -535,6 +535,11 @@ impl RouterConfigBuilder {
         self
     }
 
+    pub fn video_queue_size(mut self, size: usize) -> Self {
+        self.config.video_queue_size = size;
+        self
+    }
+
     pub fn queue_size(mut self, size: usize) -> Self {
         self.config.queue_size = size;
         self

@@ -114,6 +114,7 @@ const PLAIN: &[&str] = &[
     "tenant_resolution",
     "max_concurrent_requests",
     "queue_size",
+    "video_queue_size",
     "queue_timeout_secs",
     "prefill_max_inflight_requests_per_worker",
     "prefill_queue_size",

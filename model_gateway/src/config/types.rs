@@ -558,6 +558,9 @@ pub struct RouterConfig {
     /// permit is held for the full response, including streaming bodies.
     pub max_concurrent_requests: i32,
     pub queue_size: usize,
+    /// Offline video admission queue capacity (zero enables immediate shedding).
+    #[serde(default)]
+    pub video_queue_size: usize,
     /// Longest a request may wait inside the gateway: in the admission queue,
     /// and, in the gRPC router, from its admission (its acceptance without an
     /// admission layer) to worker selection: a request still ahead of
@@ -2140,6 +2143,7 @@ impl Default for RouterConfig {
             tenant_resolution: TenantResolutionConfig::default(),
             max_concurrent_requests: -1,
             queue_size: 100,
+            video_queue_size: 0,
             queue_timeout_secs: 60,
             prefill_max_inflight_requests_per_worker: default_disabled_limit(),
             prefill_queue_size: None,

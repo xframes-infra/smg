@@ -1517,6 +1517,11 @@ struct ServingArgs {
     #[arg(long, default_value_t = -1, allow_negative_numbers = true, help_heading = "Rate Limiting")]
     max_concurrent_requests: i32,
 
+    /// Maximum offline video requests waiting for an idle worker, across all video pools.
+    /// Zero, or --worker-overload-shed, rejects immediately. Uses --queue-timeout-secs.
+    #[arg(long, default_value_t = 0, help_heading = "Rate Limiting")]
+    video_queue_size: usize,
+
     /// Queue size for pending requests when limit reached
     #[arg(long, default_value_t = 100, help_heading = "Rate Limiting")]
     queue_size: usize,
