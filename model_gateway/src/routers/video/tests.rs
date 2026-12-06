@@ -14,7 +14,7 @@ use super::{
 };
 use axum::{
     extract::{Path, State},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, StatusCode, Uri},
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
@@ -118,6 +118,7 @@ struct Mock {
     collisions: AtomicUsize,
     busy: AtomicBool,
     failed: AtomicBool,
+    omit_admission: AtomicBool,
     jobs: parking_lot::Mutex<HashSet<String>>,
     prefix: usize,
 }
@@ -131,6 +132,9 @@ async fn health(State(s): State<Arc<Mock>>, h: HeaderMap) -> Response {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let busy = s.busy.load(Ordering::SeqCst);
+    if s.omit_admission.load(Ordering::SeqCst) {
+        return Json(json!({"status":"ready","active_sessions":usize::from(busy)})).into_response();
+    }
     Json(json!({"status":"ready","admission_busy":busy,"active_sessions":usize::from(busy)}))
         .into_response()
 }
@@ -355,10 +359,8 @@ async fn ambiguous_submission_is_not_replayed() {
         m.failed.store(true, Ordering::SeqCst)
     }
     let gateway = listen(offline_routes().with_state(v.clone())).await;
-    let r = create(&worker_client_builder().build().unwrap(), &gateway)
-        .send()
-        .await
-        .unwrap();
+    let client = worker_client_builder().build().unwrap();
+    let r = create(&client, &gateway).send().await.unwrap();
     assert_eq!(r.status(), StatusCode::BAD_GATEWAY);
     assert_eq!(
         mocks
@@ -368,6 +370,109 @@ async fn ambiguous_submission_is_not_replayed() {
         1
     );
     assert_eq!(v.offline_slots().iter().filter(|s| s.idle()).count(), 1);
+    let _other = v.admit("720p", Api::Genesis).unwrap();
+    let affected = mocks
+        .iter()
+        .find(|m| m.posts.load(Ordering::SeqCst) == 1)
+        .unwrap();
+    affected.busy.store(false, Ordering::SeqCst);
+    affected.omit_admission.store(true, Ordering::SeqCst);
+    // Even after cooldown, "ready" alone from an old Genesis worker is insufficient.
+    tokio::time::sleep(pool::RECONCILE_COOLDOWN + 3 * pool::PROBE_INTERVAL).await;
+    assert_eq!(
+        create(&client, &gateway).send().await.unwrap().status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(affected.posts.load(Ordering::SeqCst), 1);
+    affected.omit_admission.store(false, Ordering::SeqCst);
+    affected.failed.store(false, Ordering::SeqCst);
+    ready(&v, 1).await;
+    assert_eq!(affected.posts.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        create(&client, &gateway).send().await.unwrap().status(),
+        StatusCode::ACCEPTED
+    );
+    assert_eq!(affected.posts.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn openai_ambiguous_submission_reconciles_paged_jobs() {
+    #[derive(Default)]
+    struct Jobs {
+        posts: AtomicUsize,
+        running: AtomicBool,
+        checked_running: AtomicBool,
+    }
+    async fn list_jobs(State(j): State<Arc<Jobs>>, uri: Uri, h: HeaderMap) -> Json<Value> {
+        assert!(authorized(&h));
+        let data = match uri.query() {
+            Some("limit=100") if j.posts.load(Ordering::SeqCst) == 0 => vec![],
+            Some("limit=100") => (0..100)
+                .map(|i| json!({"id":format!("video_{i}"),"status":"completed"}))
+                .collect(),
+            Some("limit=100&after=video_99") => {
+                let status = if j.running.load(Ordering::SeqCst) {
+                    j.checked_running.store(true, Ordering::SeqCst);
+                    "in_progress"
+                } else {
+                    "completed"
+                };
+                vec![json!({"id":"video_100","status":status})]
+            }
+            other => panic!("unexpected job inventory query: {other:?}"),
+        };
+        Json(json!({"data":data}))
+    }
+    async fn accept_job(State(j): State<Arc<Jobs>>) -> Response {
+        if j.posts.fetch_add(1, Ordering::SeqCst) == 0 {
+            j.running.store(true, Ordering::SeqCst);
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+        (StatusCode::ACCEPTED, Json(json!({"id":"video_new"}))).into_response()
+    }
+
+    let jobs = Arc::new(Jobs::default());
+    let root = Router::new()
+        .route("/health", get(|| async { StatusCode::OK }))
+        .route("/v1/videos", get(list_jobs).post(accept_job))
+        .with_state(jobs.clone());
+    let worker_url = listen(root).await;
+    let v = Arc::new(Video::new(Duration::from_secs(5)));
+    v.sync(vec![worker(&worker_url, "720p", "openai")]);
+    ready(&v, 1).await;
+    let gateway = listen(offline_routes().with_state(v.clone())).await;
+    let client = worker_client_builder().build().unwrap();
+    let post = || {
+        client
+            .post(format!("{gateway}/v1/videos"))
+            .json(&json!({"prompt":"hello"}))
+    };
+    assert_eq!(
+        post().send().await.unwrap().status(),
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    assert_eq!(
+        post().send().await.unwrap().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let slot = v.offline_slots().pop().unwrap();
+    tokio::time::timeout(pool::RECONCILE_COOLDOWN + Duration::from_secs(5), async {
+        while !jobs.checked_running.load(Ordering::SeqCst) || !slot.busy() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("monitor must reach the second page during reconciliation");
+    assert_eq!(
+        post().send().await.unwrap().status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(jobs.posts.load(Ordering::SeqCst), 1);
+    jobs.running.store(false, Ordering::SeqCst);
+    ready(&v, 1).await;
+    assert_eq!(jobs.posts.load(Ordering::SeqCst), 1);
+    assert_eq!(post().send().await.unwrap().status(), StatusCode::ACCEPTED);
+    assert_eq!(jobs.posts.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]

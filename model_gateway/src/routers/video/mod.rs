@@ -198,10 +198,10 @@ async fn monitor(weak: Weak<Slot>, changed: tokio::sync::watch::Sender<()>) {
             break;
         }
         let snapshot = s.snapshot();
-        if Slot::needs_probe(snapshot) {
+        if s.needs_probe(snapshot) {
             // Admin removal disables admission immediately. The old lease still
             // needs a real cleanup probe even when its registry entry is draining.
-            let health = if Slot::draining(snapshot) || s.eligible() {
+            let health = if Slot::reconciling(snapshot) || s.eligible() {
                 probe(&s, snapshot).await
             } else {
                 Health::Unavailable

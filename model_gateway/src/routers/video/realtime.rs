@@ -401,17 +401,20 @@ impl Object {
     }
 }
 
-fn sniff(frame: Message) -> Result<(&'static str, Message), Fault> {
+fn sniff(frame: Message, selected: Option<&str>) -> Result<(&str, Message), Fault> {
     let mut m = Object::read(&frame).map_err(|_| Fault::Invalid("invalid_init"))?;
     if m.string("type") != Some(Some("init")) {
         return Err(Fault::Invalid("invalid_init"));
     }
     let resolution = match m.string("resolution") {
-        None => return Ok(("720p", frame)),
+        None => return Ok((selected.unwrap_or("720p"), frame)),
         Some(Some("480p")) => "480p",
         Some(Some("720p")) => "720p",
         _ => return Err(Fault::Invalid("invalid_resolution")),
     };
+    if selected.is_some_and(|r| r != resolution) {
+        return Err(Fault::Invalid("invalid_resolution"));
+    }
     // 'resolution' belongs to the pool; the single-instance strict schema does not accept it.
     m.remove("resolution");
     Ok((resolution, m.frame()?))
@@ -517,18 +520,13 @@ async fn serve(
 ) {
     let mut bound = None;
     let result = async {
-        let (mut lease, first) = match lease {
-            Some(l) => (l, None),
-            None => {
-                let Some(frame) = first_data(&mut client).await? else {
-                    return Ok(());
-                };
-                let (resolution, first) = sniff(frame)?;
-                let lease = video
-                    .realtime_admit(Some(resolution), &[], true)?
-                    .ok_or(Fault::Down)?;
-                (lease, Some(first))
-            }
+        let Some(frame) = first_data(&mut client).await? else {
+            return Ok(());
+        };
+        let (resolution, first) = sniff(frame, lease.as_ref().map(|l| l.slot.resolution.as_str()))?;
+        let mut lease = match lease {
+            Some(lease) => lease,
+            None => video.realtime_admit(Some(resolution), &[], true)?.ok_or(Fault::Down)?,
         };
         let mut excluded = Vec::new();
         let mut up = loop {
@@ -544,15 +542,6 @@ async fn serve(
                 }
                 Err(DialError::Busy) => return Err(Fault::Busy),
                 Err(DialError::Other) => return Err(Fault::Gateway),
-            }
-        };
-        let first = match first {
-            Some(m) => m,
-            None => {
-                let Some(m) = first_data(&mut client).await? else {
-                    return Ok(());
-                };
-                m
             }
         };
         let trace_id = |name: &str| {
@@ -692,6 +681,70 @@ mod tests {
         identity::{basic::Worker, builder::BasicWorkerBuilder},
         worker::WorkerStatus,
     };
+
+    #[test]
+    fn init_without_resolution_preserves_the_wire_frame() {
+        // Non-canonical encodings make accidental re-serialization visible.
+        let raw = Bytes::from_static(b"\xde\x00\x01\xa4type\xa4init");
+        for (selected, expected) in [(None, "720p"), (Some("480p"), "480p")] {
+            let (res, message) = sniff(Message::Binary(raw.clone()), selected).unwrap();
+            assert_eq!(res, expected);
+            assert!(matches!(message, Message::Binary(b) if b.as_ptr() == raw.as_ptr()));
+        }
+        let text = r#"{ "type" : "init" }"#;
+        let (_, message) = sniff(Message::Text(text.into()), Some("720p")).unwrap();
+        assert!(matches!(message, Message::Text(t) if t.as_str() == text));
+    }
+
+    #[test]
+    fn init_resolution_is_checked_then_removed() {
+        let image = Mp::Binary(vec![0, 255, 128]);
+        let msg = Object::Binary(vec![
+            ("type".into(), "init".into()),
+            ("resolution".into(), "480p".into()),
+            ("image".into(), image.clone()),
+        ])
+        .frame()
+        .unwrap();
+        assert!(matches!(
+            sniff(msg.clone(), Some("720p")),
+            Err(Fault::Invalid("invalid_resolution"))
+        ));
+        for selected in [None, Some("480p")] {
+            let (res, frame) = sniff(msg.clone(), selected).unwrap();
+            assert_eq!(res, "480p");
+            let Object::Binary(fields) = Object::read(&frame).unwrap() else {
+                panic!("expected MessagePack map")
+            };
+            assert_eq!(
+                fields,
+                vec![
+                    ("type".into(), "init".into()),
+                    ("image".into(), image.clone())
+                ]
+            );
+        }
+        let msg = |s: &str| Message::Text(s.to_owned().into());
+        let (_, frame) =
+            sniff(msg(r#"{"type":"init","resolution":"720p"}"#), Some("720p")).unwrap();
+        let Object::Text(fields) = Object::read(&frame).unwrap() else {
+            panic!("expected JSON object")
+        };
+        assert_eq!(Value::Object(fields), json!({"type":"init"}));
+        for value in [Value::Null, json!(480), json!("1080p")] {
+            let invalid = json!({"type":"init","resolution":value}).to_string();
+            assert!(matches!(
+                sniff(msg(&invalid), Some("480p")),
+                Err(Fault::Invalid("invalid_resolution"))
+            ));
+        }
+        for bad in ["[]", "invalid", r#"{"type":"event"}"#] {
+            assert!(matches!(
+                sniff(msg(bad), Some("480p")),
+                Err(Fault::Invalid("invalid_init"))
+            ));
+        }
+    }
 
     fn endpoint(label: &str, resolution: &str, resource: &str) -> Arc<Slot> {
         let worker = BasicWorkerBuilder::<NoConnector>::new(format!("http://{label}.invalid"))

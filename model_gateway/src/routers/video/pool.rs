@@ -19,6 +19,7 @@ pub(crate) enum Api {
 
 pub(super) const PROBE_INTERVAL: Duration = Duration::from_millis(250);
 pub(super) const RELEASE_TIMEOUT: Duration = Duration::from_secs(90);
+pub(super) const RECONCILE_COOLDOWN: Duration = Duration::from_secs(15);
 const UNAVAILABLE: u64 = 0;
 const IDLE: u64 = 1;
 const LEASED: u64 = 2;
@@ -27,7 +28,8 @@ const WORKER_BUSY: u64 = 4;
 const UNKNOWN_JOB: u64 = 5;
 const WARMING: u64 = 6;
 const FAILED: u64 = 7;
-const MASK: u64 = 7;
+const UNKNOWN_JOB_FREE_ONCE: u64 = 8;
+const MASK: u64 = 15;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum Health {
@@ -74,15 +76,21 @@ impl Slot {
         self.worker.is_healthy() && self.worker.circuit_breaker_state() == CircuitState::Closed
     }
     pub fn held(&self) -> bool {
-        matches!(self.snapshot() & MASK, LEASED | DRAINING)
+        matches!(
+            self.snapshot() & MASK,
+            LEASED | DRAINING | UNKNOWN_JOB | UNKNOWN_JOB_FREE_ONCE
+        )
     }
-    pub fn draining(snapshot: u64) -> bool {
-        snapshot & MASK == DRAINING
+    pub fn reconciling(snapshot: u64) -> bool {
+        matches!(
+            snapshot & MASK,
+            DRAINING | UNKNOWN_JOB | UNKNOWN_JOB_FREE_ONCE
+        )
     }
     pub fn occupies_group(&self) -> bool {
         matches!(
             self.snapshot() & MASK,
-            LEASED | DRAINING | WORKER_BUSY | UNKNOWN_JOB
+            LEASED | DRAINING | WORKER_BUSY | UNKNOWN_JOB | UNKNOWN_JOB_FREE_ONCE
         )
     }
     pub fn failed(&self) -> bool {
@@ -101,11 +109,18 @@ impl Slot {
     pub fn idle(&self) -> bool {
         self.snapshot() & MASK == IDLE && self.eligible()
     }
-    pub fn needs_probe(snapshot: u64) -> bool {
-        !matches!(snapshot & MASK, LEASED | UNKNOWN_JOB)
+    pub fn needs_probe(&self, snapshot: u64) -> bool {
+        match snapshot & MASK {
+            LEASED => false,
+            UNKNOWN_JOB => self.times.lock().1.elapsed() >= RECONCILE_COOLDOWN,
+            _ => true,
+        }
     }
     pub fn needs_job_inventory(snapshot: u64) -> bool {
-        matches!(snapshot & MASK, UNAVAILABLE | WORKER_BUSY | DRAINING)
+        matches!(
+            snapshot & MASK,
+            UNAVAILABLE | WORKER_BUSY | DRAINING | UNKNOWN_JOB | UNKNOWN_JOB_FREE_ONCE
+        )
     }
 
     fn transition(&self, snapshot: u64, next: u64) -> Option<u64> {
@@ -130,22 +145,31 @@ impl Slot {
 
     pub fn update_probe(&self, snapshot: u64, health: Health) -> bool {
         let state = snapshot & MASK;
-        if !Self::needs_probe(snapshot) {
+        if state == LEASED {
             return false;
         }
         let mut times = self.times.lock();
-        let next = match health {
-            Health::Free => IDLE,
-            _ if state == DRAINING && times.1.elapsed() < RELEASE_TIMEOUT => return false,
-            _ if state == DRAINING => UNAVAILABLE,
-            Health::Busy => WORKER_BUSY,
-            Health::Failed => FAILED,
-            Health::Warming => WARMING,
-            Health::Unavailable => UNAVAILABLE,
+        let next = match (state, health) {
+            (UNKNOWN_JOB, _) if times.1.elapsed() < RECONCILE_COOLDOWN => return false,
+            (UNKNOWN_JOB, Health::Free) => UNKNOWN_JOB_FREE_ONCE,
+            (
+                UNKNOWN_JOB | UNKNOWN_JOB_FREE_ONCE,
+                Health::Unavailable | Health::Failed | Health::Warming,
+            ) => UNKNOWN_JOB,
+            (_, Health::Free) => IDLE,
+            (DRAINING, _) if times.1.elapsed() < RELEASE_TIMEOUT => return false,
+            (DRAINING, _) => UNAVAILABLE,
+            (_, Health::Busy) => WORKER_BUSY,
+            (_, Health::Failed) => FAILED,
+            (_, Health::Warming) => WARMING,
+            (_, Health::Unavailable) => UNAVAILABLE,
         };
         if next != state && self.transition(snapshot, next).is_some() {
             if next == IDLE {
                 times.0 = Instant::now();
+                if state == UNKNOWN_JOB_FREE_ONCE {
+                    tracing::info!(worker=%self.worker.redacted_url(), "reconciled indeterminate video submission; worker is idle");
+                }
             }
             if state == DRAINING && next == UNAVAILABLE {
                 tracing::warn!(worker=%self.worker.redacted_url(), "video worker drain timed out");
@@ -161,10 +185,12 @@ pub(super) struct Lease {
     generation: u64,
 }
 impl Lease {
-    // No jid came back. An HTTP success from /health alone cannot rule out a
-    // delayed submission. Reconcile the worker before registering it anew.
+    // Give a possibly delivered POST time to appear in the worker's admission
+    // state or job list before the monitor can confirm the slot is free.
     pub fn unknown_submission(&self) {
+        let mut times = self.slot.times.lock();
         if self.slot.transition(self.generation, UNKNOWN_JOB).is_some() {
+            times.1 = Instant::now();
             tracing::error!(worker=%self.slot.worker.redacted_url(), "indeterminate video submission; worker requires reconciliation");
         }
     }
@@ -196,6 +222,44 @@ mod tests {
         connection::engine::NoConnector, identity::builder::BasicWorkerBuilder,
         worker::WorkerStatus,
     };
+
+    #[test]
+    fn unknown_submission_requires_cooldown_and_consecutive_free_probes() {
+        let w = BasicWorkerBuilder::<NoConnector>::new("http://worker.invalid").build();
+        w.set_status(WorkerStatus::Ready);
+        let slot = Arc::new(Slot::new(Arc::new(w), "720p".into(), Api::Genesis));
+        slot.update_probe(slot.snapshot(), Health::Free);
+        for observe_busy in [false, true] {
+            let lease = slot.acquire().unwrap();
+            lease.unknown_submission();
+            drop(lease);
+            let quarantined = slot.snapshot();
+            assert!(slot.held() && !slot.needs_probe(quarantined));
+            assert!(!slot.update_probe(quarantined, Health::Free));
+            assert!(slot.acquire().is_none());
+            slot.times.lock().1 = Instant::now() - RECONCILE_COOLDOWN;
+            assert!(slot.needs_probe(quarantined) && Slot::needs_job_inventory(quarantined));
+            if observe_busy {
+                slot.update_probe(quarantined, Health::Busy);
+                assert!(slot.busy() && slot.acquire().is_none());
+                assert!(Slot::needs_job_inventory(slot.snapshot()));
+            } else {
+                slot.update_probe(quarantined, Health::Free);
+                let once = slot.snapshot();
+                assert!(slot.held() && Slot::needs_job_inventory(once));
+                assert!(slot.acquire().is_none());
+                for _ in 0..2 {
+                    slot.update_probe(slot.snapshot(), Health::Unavailable);
+                    assert!(slot.held() && !slot.idle());
+                }
+                slot.update_probe(once, Health::Free);
+                slot.update_probe(slot.snapshot(), Health::Free);
+                assert!(slot.acquire().is_none(), "failure breaks the free streak");
+            }
+            slot.update_probe(slot.snapshot(), Health::Free);
+            assert!(slot.idle());
+        }
+    }
 
     #[test]
     fn timed_out_drain_requires_a_new_successful_probe() {
