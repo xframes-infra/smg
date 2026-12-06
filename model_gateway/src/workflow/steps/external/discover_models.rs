@@ -291,10 +291,24 @@ impl StepExecutor<WorkerWorkflowData> for DiscoverModelsStep {
         }
 
         let config = &context.data.config;
-        if let Some((resolution, _)) = crate::routers::video::profile(&config.labels)
-            .map_err(|message| WorkflowError::StepFailed {
+        if let Some(profile) = crate::routers::omni::profile(&config.labels).map_err(|message| {
+            WorkflowError::StepFailed {
                 step_id: StepId::new("discover_models"),
                 message: message.to_owned(),
+            }
+        })? {
+            let model = profile
+                .model
+                .unwrap_or_else(|| format!("omni-{}", profile.role.name()));
+            context.data.model_cards = vec![ModelCard::new(model)];
+            return Ok(StepResult::Success);
+        }
+        if let Some((resolution, _)) =
+            crate::routers::video::profile(&config.labels).map_err(|message| {
+                WorkflowError::StepFailed {
+                    step_id: StepId::new("discover_models"),
+                    message: message.to_owned(),
+                }
             })?
         {
             context.data.model_cards = vec![ModelCard::new(format!("genesis-{resolution}"))];

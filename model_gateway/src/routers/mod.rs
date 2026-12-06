@@ -34,6 +34,7 @@ pub mod grpc;
 pub mod http;
 pub(crate) mod message_threads;
 pub(crate) mod provider_support;
+pub(crate) mod omni;
 pub(crate) mod video;
 
 pub use common::body_policy::BodyPolicy;

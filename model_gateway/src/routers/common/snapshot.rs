@@ -85,6 +85,9 @@ impl RoutingPool {
     /// Whether `worker` is a member of this pool: the one rule of
     /// membership. The snapshot projects its pools by it.
     pub(crate) fn matches(self, worker: &dyn Worker) -> bool {
+        if worker.metadata().spec.labels.contains_key("omni.role") {
+            return false;
+        }
         match self {
             Self::HttpRegular => {
                 *worker.worker_type() == WorkerType::Regular

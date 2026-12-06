@@ -112,7 +112,7 @@ impl RequestBodyTimeouts {
 
 /// `request` with its body under the two clocks, and the flag the read's end
 /// is written to.
-fn timed(request: Request<Body>, timeouts: RequestBodyTimeouts) -> (Request<Body>, Arc<AtomicU8>) {
+pub(crate) fn timed(request: Request<Body>, timeouts: RequestBodyTimeouts) -> (Request<Body>, Arc<AtomicU8>) {
     let outcome = Arc::new(AtomicU8::new(READING));
     // The request timeout counts from here, inside the admission layers: a
     // wait for a permit is bounded by its own timeout and is not time the
@@ -125,7 +125,7 @@ fn timed(request: Request<Body>, timeouts: RequestBodyTimeouts) -> (Request<Body
 
 /// The response a request leaves with once its body read is settled: the
 /// inner service's own, or the 408 / 413 the read's end calls for.
-fn settled(timeouts: RequestBodyTimeouts, outcome: &AtomicU8, response: Response) -> Response {
+pub(crate) fn settled(timeouts: RequestBodyTimeouts, outcome: &AtomicU8, response: Response) -> Response {
     match outcome.load(Ordering::Acquire) {
         STALLED => {
             let timeout_secs = timeouts.stall.map_or(0, |stall| stall.as_secs());

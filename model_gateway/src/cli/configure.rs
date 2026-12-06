@@ -1311,6 +1311,7 @@ impl CliArgs {
             .log_mm_timing(self.workers.log_mm_timing)
             .max_concurrent_requests(self.serving.max_concurrent_requests)
             .video_queue_size(self.serving.video_queue_size)
+            .omni_queue_size(self.serving.omni_queue_size)
             .queue_size(self.serving.queue_size)
             .queue_timeout_secs(self.serving.queue_timeout_secs)
             .prefill_max_inflight_requests_per_worker(

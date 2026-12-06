@@ -1497,6 +1497,16 @@ pub fn build_apps(
     // the bound on the buffered body read (inside admission, so a stalled
     // upload releases its permit, and inside the stream-vs-buffer decision,
     // since the streamed relay has its own watchdog).
+    let config = &app_state.context.router_config;
+    let omni = crate::routers::omni::attach(
+        app_state.context.worker_registry.clone(),
+        if config.worker_overload_shed {
+            0
+        } else {
+            config.omni_queue_size
+        },
+        Duration::from_secs(config.queue_timeout_secs),
+    );
     let typed_routes = Router::new()
         .route("/v1/responses", post(v1_responses))
         .route("/v1/responses/{response_id}", get(v1_responses_get))
@@ -1542,23 +1552,28 @@ pub fn build_apps(
         .route("/v1/systemone", post(v1_systemone))
         .route_layer(
             tower::ServiceBuilder::new()
+                .layer(middleware::SseKeepAlive::from_config(config).layer())
+                .layer(
+                    StreamBodyState::new(app_state.router.clone(), app_state.context.clone())
+                        .layer(),
+                )
+                .layer(middleware::RequestBodyTimeouts::from_config(config).layer()),
+        )
+        .route_layer(axum::middleware::from_fn_with_state(
+            (
+                omni.clone(),
+                middleware::RequestBodyTimeouts::from_config(config),
+            ),
+            crate::routers::omni::dispatch_chat,
+        ))
+        .route_layer(
+            tower::ServiceBuilder::new()
                 .layer(middleware::MessagesErrorEnvelopeLayer)
                 .layer(InertLayer(wasm_layer.clone()))
                 .layer(InertLayer(serving_auth_layer.clone()))
                 .layer(tenant_resolution_state.clone().layer())
                 .layer(InertLayer(priority_admission.clone()))
-                .layer(InertLayer(legacy_limit.clone()))
-                .layer(
-                    middleware::SseKeepAlive::from_config(&app_state.context.router_config).layer(),
-                )
-                .layer(
-                    StreamBodyState::new(app_state.router.clone(), app_state.context.clone())
-                        .layer(),
-                )
-                .layer(
-                    middleware::RequestBodyTimeouts::from_config(&app_state.context.router_config)
-                        .layer(),
-                ),
+                .layer(InertLayer(legacy_limit.clone())),
         );
     // Tokenize / Detokenize and the Realtime REST endpoints: the same
     // protection and the same body clocks, without the two stream layers of
@@ -1618,7 +1633,12 @@ pub fn build_apps(
     );
     // Realtime video has capacity-one admission. Handshakes and session
     // controls must never wait behind queued generation requests.
-    let video_ws_routes = video_ws_routes.route_layer(
+    let omni_routes = crate::routers::omni::routes(omni).route_layer(
+        middleware::RequestBodyTimeouts::from_config(config)
+            .stall_only()
+            .layer(),
+    );
+    let session_routes = video_ws_routes.merge(omni_routes).route_layer(
         tower::ServiceBuilder::new()
             .layer(InertLayer(serving_auth_layer.clone()))
             .layer(tenant_resolution_state.clone().layer()),
@@ -1782,7 +1802,7 @@ pub fn build_apps(
     let data = Router::new()
         .merge(protected_routes)
         .merge(realtime_routes)
-        .merge(video_ws_routes)
+        .merge(session_routes)
         .merge(multipart_upload_routes)
         .merge(public_routes);
     let mut control_plane = Router::new().merge(admin_routes).merge(worker_routes);

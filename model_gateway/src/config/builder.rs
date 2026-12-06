@@ -535,6 +535,11 @@ impl RouterConfigBuilder {
         self
     }
 
+    pub fn omni_queue_size(mut self, size: usize) -> Self {
+        self.config.omni_queue_size = size;
+        self
+    }
+
     pub fn video_queue_size(mut self, size: usize) -> Self {
         self.config.video_queue_size = size;
         self

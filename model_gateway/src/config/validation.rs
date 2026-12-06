@@ -1465,7 +1465,16 @@ impl ConfigValidator {
             ));
         }
 
-        if (config.queue_size > 0 || config.video_queue_size > 0) && config.queue_timeout_secs == 0 {
+        if config.omni_queue_size > Semaphore::MAX_PERMITS {
+            return Err(ConfigError::invalid_value(
+                "omni_queue_size",
+                config.omni_queue_size,
+                "Exceeds the maximum supported queue size",
+            ));
+        }
+        if (config.queue_size > 0 || config.video_queue_size > 0 || config.omni_queue_size > 0)
+            && config.queue_timeout_secs == 0
+        {
             return Err(ConfigError::invalid_value(
                 "queue_timeout_secs",
                 config.queue_timeout_secs,

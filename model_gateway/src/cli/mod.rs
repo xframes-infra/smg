@@ -1522,6 +1522,10 @@ struct ServingArgs {
     #[arg(long, default_value_t = 0, help_heading = "Rate Limiting")]
     video_queue_size: usize,
 
+    /// Maximum waiting requests per short-lived Omni role (zero sheds immediately).
+    #[arg(long, default_value_t = 0, help_heading = "Rate Limiting")]
+    omni_queue_size: usize,
+
     /// Queue size for pending requests when limit reached
     #[arg(long, default_value_t = 100, help_heading = "Rate Limiting")]
     queue_size: usize,

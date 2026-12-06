@@ -144,7 +144,13 @@ impl StepExecutor<WorkerWorkflowData> for CreateExternalWorkersStep {
             }
             (
                 merged,
-                app_context.router_config.health_check.endpoint.clone(),
+                if config.labels.get("omni.role").is_some_and(|r| r == "brain")
+                    && !config.url.trim_end_matches('/').ends_with("/brain")
+                {
+                    "/brain/health".to_owned()
+                } else {
+                    app_context.router_config.health_check.endpoint.clone()
+                },
             )
         };
 
